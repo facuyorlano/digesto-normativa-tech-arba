@@ -1,6 +1,6 @@
 import { neon } from '@neondatabase/serverless';
 import { createHmac, randomUUID, timingSafeEqual, scryptSync } from 'node:crypto';
-const fields=['title','type','number','year','authority','jurisdiction','category','scope','status','published','effective','url','summary','notes','details','parent_id','relation_type'];
+const fields=['title','type','number','year','authority','jurisdiction','category','scope','status','published','effective','url','pdf_url','summary','notes','details','parent_id','relation_type'];
 const states=['Por verificar','Vigente','Modificada','Derogada','Referencia','No vigente'];
 const scopes=['Buenos Aires','Nacional','Constitucional','Internacional / referencia'];
 const events=['Actualización','Modificación','Derogación','Corrección de ficha'];
@@ -17,7 +17,7 @@ function cookie(res,value,maxAge){res.setHeader('Set-Cookie','digesto_session='+
 function validURL(s){try{const u=new URL(s);return ['https:','http:'].includes(u.protocol)&&!u.username&&!u.password}catch{return false}}
 function clean(v,max=500){return String(v??'').trim().slice(0,max)}
 function date(v){return !v||/^\d{4}-\d{2}-\d{2}$/.test(v)}
-function validate(b){const data={};for(const k of fields)data[k]=clean(b[k],['summary','notes','details'].includes(k)?12000:500);for(const k of ['title','type','category','scope','summary','url'])if(!data[k])throw Error('Falta completar '+k);if(!validURL(data.url))throw Error('El enlace de la norma debe ser HTTP o HTTPS');if(!states.includes(data.status)||!scopes.includes(data.jurisdiction))throw Error('Estado o ámbito inválido');if(!date(data.published)||!date(data.effective))throw Error('Fecha inválida');if(data.year&&!/^\d{4}$/.test(data.year))throw Error('Año inválido');data.updated=new Date().toISOString().slice(0,10);return data}
+function validate(b){const data={};for(const k of fields)data[k]=clean(b[k],['summary','notes','details'].includes(k)?12000:500);for(const k of ['title','type','category','scope','summary','url'])if(!data[k])throw Error('Falta completar '+k);if(!validURL(data.url))throw Error('El enlace de la norma debe ser HTTP o HTTPS');if(data.pdf_url&&!validURL(data.pdf_url))throw Error('Enlace PDF inválido');if(!states.includes(data.status)||!scopes.includes(data.jurisdiction))throw Error('Estado o ámbito inválido');if(!date(data.published)||!date(data.effective))throw Error('Fecha inválida');if(data.year&&!/^\d{4}$/.test(data.year))throw Error('Año inválido');data.updated=new Date().toISOString().slice(0,10);return data}
 export default async function handler(req,res){
 res.setHeader('Cache-Control','private, no-store, max-age=0');res.setHeader('X-Content-Type-Options','nosniff');
 const fail=(status,error)=>res.status(status).json({error});
@@ -49,6 +49,7 @@ if(!equal(computed,config.hash))return fail(403,'Clave de edición incorrecta.')
 await sql`DELETE FROM login_attempts WHERE ip=${key}`;res.setHeader('Set-Cookie',editorCookie(editorSession(req),14400));return res.json({ok:true,editor:true});
 }
 if(req.method==='POST'&&b.action==='editor_logout'){res.setHeader('Set-Cookie',editorCookie('',0));return res.json({ok:true,editor:false})}
+if(req.method==='GET'&&req.query?.pdf){const id=clean(req.query.pdf,100);const [row]=await sql`SELECT data FROM norms WHERE id=${id} AND NOT (data ? 'archived_at')`;if(!row)return fail(404,'Ficha no disponible.');const {downloadNorm}=await import('../lib/download.js');return await downloadNorm(row.data,res)}
 if(req.method==='GET'){const editor=editorAuthorized(req);const results=await sql`SELECT id,data,revision FROM norms WHERE ${editor} OR NOT (data ? 'archived_at') ORDER BY CASE WHEN id ~ '^n[0-9]+$' THEN 0 ELSE 1 END, CASE WHEN id ~ '^n[0-9]+$' THEN substring(id from 2)::int END, updated_at DESC`;const records=results.map(r=>({...r.data,id:r.id,revision:r.revision}));return res.json({editor,rows:records.filter(r=>!r.archived_at),archived:editor?records.filter(r=>r.archived_at):[]})}
 const id=clean(b.id,100);
 if(b.action==='history'){const editor=editorAuthorized(req);const history=await sql`SELECT h.event,h.author,h.reason,h.source_url,h.effective_date,h.before_data,h.after_data,h.created_at FROM norm_history h JOIN norms n ON n.id=h.norm_id WHERE h.norm_id=${id} AND (${editor} OR NOT (n.data ? 'archived_at')) ORDER BY h.id DESC LIMIT 200`;return res.json({history})}
