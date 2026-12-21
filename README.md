@@ -1,3 +1,3 @@
 # Digesto normativo tecnológico ARBA
 
-Catálogo de consulta y gestión colaborativa de normativa pública. No almacenar información tributaria reservada ni datos personales de contribuyentes.
+Consulta y gestión de normativa pública de la Gerencia de Auditoría. Backend Neon/Postgres; Vercel Functions. Configurar DATABASE_URL, ACCESS_PASSWORD y SESSION_SECRET como variables secretas en Vercel. El acceso es compartido y no es apropiado para información protegida o secreta. No subir secretos al repositorio. Los cambios registran responsable declarado, fuente, fecha, motivo, versión anterior y nueva. La carga inicial mantiene el estado de verificación pendiente salvo referencias.\n
