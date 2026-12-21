@@ -49,11 +49,25 @@ if(!equal(computed,config.hash))return fail(403,'Clave de edición incorrecta.')
 await sql`DELETE FROM login_attempts WHERE ip=${key}`;res.setHeader('Set-Cookie',editorCookie(editorSession(req),14400));return res.json({ok:true,editor:true});
 }
 if(req.method==='POST'&&b.action==='editor_logout'){res.setHeader('Set-Cookie',editorCookie('',0));return res.json({ok:true,editor:false})}
-if(req.method==='GET'){const results=await sql`SELECT id,data,revision FROM norms ORDER BY CASE WHEN id ~ '^n[0-9]+$' THEN 0 ELSE 1 END, CASE WHEN id ~ '^n[0-9]+$' THEN substring(id from 2)::int END, updated_at DESC`;return res.json({editor:editorAuthorized(req),rows:results.map(r=>({...r.data,id:r.id,revision:r.revision}))})}
+if(req.method==='GET'){const editor=editorAuthorized(req);const results=await sql`SELECT id,data,revision FROM norms WHERE ${editor} OR NOT (data ? 'archived_at') ORDER BY CASE WHEN id ~ '^n[0-9]+$' THEN 0 ELSE 1 END, CASE WHEN id ~ '^n[0-9]+$' THEN substring(id from 2)::int END, updated_at DESC`;const records=results.map(r=>({...r.data,id:r.id,revision:r.revision}));return res.json({editor,rows:records.filter(r=>!r.archived_at),archived:editor?records.filter(r=>r.archived_at):[]})}
 const id=clean(b.id,100);
-if(b.action==='history'){const history=await sql`SELECT event,author,reason,source_url,effective_date,before_data,after_data,created_at FROM norm_history WHERE norm_id=${id} ORDER BY id DESC LIMIT 200`;return res.json({history})}
-if(!['add','update'].includes(b.action))return fail(400,'Acción inválida');
+if(b.action==='history'){const editor=editorAuthorized(req);const history=await sql`SELECT h.event,h.author,h.reason,h.source_url,h.effective_date,h.before_data,h.after_data,h.created_at FROM norm_history h JOIN norms n ON n.id=h.norm_id WHERE h.norm_id=${id} AND (${editor} OR NOT (n.data ? 'archived_at')) ORDER BY h.id DESC LIMIT 200`;return res.json({history})}
+if(!['add','update','archive','restore'].includes(b.action))return fail(400,'Acción inválida');
 if(!editorAuthorized(req))return fail(403,'Activá el modo edición para modificar la normativa.');
+if(b.action==='archive'||b.action==='restore'){
+ const archive=b.action==='archive',revision=Number(b.revision),author=clean(b.author,150),reason=clean(b.reason,5000);
+ if(!id||!Number.isInteger(revision)||revision<1||!author||!reason)return fail(400,'Indicá responsable, motivo y versión de la ficha.');
+ const changed=await sql`WITH previous AS (
+ SELECT id,data FROM norms WHERE id=${id} AND revision=${revision} AND (data ? 'archived_at')=${!archive} FOR UPDATE
+ ), changed AS (
+ UPDATE norms n SET data=CASE WHEN ${archive} THEN jsonb_set(n.data,'{archived_at}',to_jsonb(now()::text)) ELSE n.data-'archived_at' END,revision=n.revision+1,updated_at=now()
+ FROM previous p WHERE n.id=p.id AND n.revision=${revision}
+ AND (CASE WHEN ${archive} THEN NOT EXISTS (SELECT 1 FROM norms c WHERE c.data->>'parent_id'=n.id AND NOT (c.data ? 'archived_at')) ELSE COALESCE(p.data->>'parent_id','')='' OR EXISTS (SELECT 1 FROM norms par WHERE par.id=p.data->>'parent_id' AND NOT (par.data ? 'archived_at')) END)
+ RETURNING n.id,n.data,p.data AS before_data
+ ) INSERT INTO norm_history(norm_id,event,author,reason,before_data,after_data) SELECT id,${archive?'Borrado del digesto':'Restauración'},${author},${reason},before_data,data FROM changed RETURNING norm_id`;
+ if(!changed.length)return fail(409,archive?'No se pudo borrar: puede haber fichas vinculadas activas o una versión más reciente.':'No se pudo restaurar: restaurá primero la norma principal o actualizá la lista.');
+ return res.json({ok:true});
+}
 let data;try{data=validate(b)}catch(e){return fail(400,e.message)}
 if(b.action==='update'&&b.relation_type===undefined){const [prior]=await sql`SELECT data FROM norms WHERE id=${id}`;if(prior?.data.parent_id){data.parent_id=prior.data.parent_id;data.relation_type=prior.data.relation_type||(prior.data.type==='Anexo'?'Anexo':'Reglamentaria')}}
 if(data.type==='Anexo')data.relation_type='Anexo';
@@ -61,7 +75,7 @@ if(data.relation_type&&!['Anexo','Reglamentaria'].includes(data.relation_type))r
 if(data.relation_type==='Anexo'&&data.type!=='Anexo')return fail(400,'Seleccioná el tipo Anexo.');
 if(data.relation_type){
  if(!data.parent_id||data.parent_id===id)return fail(400,'Seleccioná la norma principal.');
- const all=await sql`SELECT id,data->>'parent_id' AS parent_id,data->>'type' AS type FROM norms`;
+ const all=await sql`SELECT id,data->>'parent_id' AS parent_id,data->>'type' AS type FROM norms WHERE NOT (data ? 'archived_at')`;
  const byId=new Map(all.map(v=>[v.id,v]));let parent=byId.get(data.parent_id);if(!parent||parent.type==='Anexo')return fail(400,'La norma principal debe existir y no puede ser un anexo.');
  const seen=new Set([id]);while(parent){if(seen.has(parent.id))return fail(400,'La vinculación generaría una relación circular.');seen.add(parent.id);parent=byId.get(parent.parent_id)}
  if(data.type==='Anexo'&&all.some(v=>v.parent_id===id))return fail(400,'Una norma con documentos vinculados no puede convertirse en anexo.');
@@ -79,7 +93,7 @@ if(!events.includes(event)||!Number.isInteger(revision)||revision<1)return fail(
 if(['Derogación','Modificación'].includes(event)&&!source)return fail(400,'La norma modificatoria o derogatoria debe estar enlazada.');
 if(event==='Derogación')data.status='Derogada';if(event==='Modificación')data.status='Modificada';data.id=id;
 const payload=JSON.stringify(data);
-const changed=await sql`WITH previous AS (SELECT id,data FROM norms WHERE id=${id} AND revision=${revision} FOR UPDATE), changed AS (UPDATE norms n SET data=${payload}::jsonb,revision=n.revision+1,updated_at=now() FROM previous p WHERE n.id=p.id AND n.revision=${revision} RETURNING n.id,n.data,p.data AS before_data) INSERT INTO norm_history(norm_id,event,author,reason,source_url,effective_date,before_data,after_data) SELECT id,${event},${author},${reason},${source},${effective},before_data,data FROM changed RETURNING norm_id`;
+const changed=await sql`WITH previous AS (SELECT id,data FROM norms WHERE id=${id} AND revision=${revision} AND NOT (data ? 'archived_at') FOR UPDATE), changed AS (UPDATE norms n SET data=${payload}::jsonb,revision=n.revision+1,updated_at=now() FROM previous p WHERE n.id=p.id AND n.revision=${revision} RETURNING n.id,n.data,p.data AS before_data) INSERT INTO norm_history(norm_id,event,author,reason,source_url,effective_date,before_data,after_data) SELECT id,${event},${author},${reason},${source},${effective},before_data,data FROM changed RETURNING norm_id`;
 if(!changed.length)return fail(409,'La ficha fue modificada por otro usuario. Cerrá y volvé a abrir la versión más reciente.');
 return res.json({ok:true});
 }catch(e){console.error('Digesto operation failed',e?.code||e?.name||'error');return fail(500,'No se pudo acceder al digesto. Intentá nuevamente.')}
