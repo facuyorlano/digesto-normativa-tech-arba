@@ -1,6 +1,6 @@
 import { neon } from '@neondatabase/serverless';
 import { createHmac, randomUUID, timingSafeEqual, scryptSync } from 'node:crypto';
-const fields=['title','type','number','year','authority','jurisdiction','category','scope','status','published','effective','url','summary','notes','details','parent_id'];
+const fields=['title','type','number','year','authority','jurisdiction','category','scope','status','published','effective','url','summary','notes','details','parent_id','relation_type'];
 const states=['Por verificar','Vigente','Modificada','Derogada','Referencia','No vigente'];
 const scopes=['Buenos Aires','Nacional','Constitucional','Internacional / referencia'];
 const events=['Actualización','Modificación','Derogación','Corrección de ficha'];
@@ -55,12 +55,16 @@ if(b.action==='history'){const history=await sql`SELECT event,author,reason,sour
 if(!['add','update'].includes(b.action))return fail(400,'Acción inválida');
 if(!editorAuthorized(req))return fail(403,'Activá el modo edición para modificar la normativa.');
 let data;try{data=validate(b)}catch(e){return fail(400,e.message)}
-if(data.type==='Anexo'){
- if(!data.parent_id&&b.action==='update'&&b.parent_id===undefined){const [prior]=await sql`SELECT data->>'parent_id' AS parent_id FROM norms WHERE id=${id}`;data.parent_id=prior?.parent_id||''}
- if(!data.parent_id||data.parent_id===id)return fail(400,'Seleccioná la norma principal del anexo.');
- const [parent]=await sql`SELECT data FROM norms WHERE id=${data.parent_id}`;
- if(!parent||parent.data.type==='Anexo'||parent.data.parent_id)return fail(400,'La norma principal debe existir y no puede ser un anexo.');
- if(b.action==='update'){const [child]=await sql`SELECT id FROM norms WHERE data->>'parent_id'=${id} LIMIT 1`;if(child)return fail(400,'Una norma con anexos no puede convertirse en anexo.')}
+if(b.action==='update'&&b.relation_type===undefined){const [prior]=await sql`SELECT data FROM norms WHERE id=${id}`;if(prior?.data.parent_id){data.parent_id=prior.data.parent_id;data.relation_type=prior.data.relation_type||(prior.data.type==='Anexo'?'Anexo':'Reglamentaria')}}
+if(data.type==='Anexo')data.relation_type='Anexo';
+if(data.relation_type&&!['Anexo','Reglamentaria'].includes(data.relation_type))return fail(400,'Relación normativa inválida.');
+if(data.relation_type==='Anexo'&&data.type!=='Anexo')return fail(400,'Seleccioná el tipo Anexo.');
+if(data.relation_type){
+ if(!data.parent_id||data.parent_id===id)return fail(400,'Seleccioná la norma principal.');
+ const all=await sql`SELECT id,data->>'parent_id' AS parent_id,data->>'type' AS type FROM norms`;
+ const byId=new Map(all.map(v=>[v.id,v]));let parent=byId.get(data.parent_id);if(!parent||parent.type==='Anexo')return fail(400,'La norma principal debe existir y no puede ser un anexo.');
+ const seen=new Set([id]);while(parent){if(seen.has(parent.id))return fail(400,'La vinculación generaría una relación circular.');seen.add(parent.id);parent=byId.get(parent.parent_id)}
+ if(data.type==='Anexo'&&all.some(v=>v.parent_id===id))return fail(400,'Una norma con documentos vinculados no puede convertirse en anexo.');
 }else data.parent_id='';
 const author=clean(b.author,150),reason=clean(b.reason,5000),source=clean(b.source_url,500),effective=clean(b.effective_date,20);
 if(!author||!reason)return fail(400,'Indicá responsable y motivo.');
